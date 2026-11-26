@@ -16,6 +16,7 @@ import (
 
 	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/contextutils"
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/pool"
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/resolver"
@@ -28,6 +29,7 @@ import (
 	"github.com/metacubex/http"
 	"github.com/metacubex/quic-go"
 	"github.com/metacubex/tls"
+	"github.com/yosida95/uritemplate/v3"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -38,6 +40,7 @@ type Masque struct {
 	tunDevice   ipStack
 	resolver    resolver.Resolver
 	uri         string
+	udpTemplate *uritemplate.Template
 	h2Transport *http.Transport
 	l4Client    *masque.L4Client
 
@@ -52,14 +55,18 @@ type Masque struct {
 
 type MasqueOption struct {
 	BasicOption
-	Name             string `proxy:"name"`
-	Server           string `proxy:"server"`
-	Port             int    `proxy:"port"`
-	PrivateKey       string `proxy:"private-key"`
-	PublicKey        string `proxy:"public-key"`
-	Ip               string `proxy:"ip,omitempty"`
-	Ipv6             string `proxy:"ipv6,omitempty"`
-	URI              string `proxy:"uri,omitempty"`
+	Name       string `proxy:"name"`
+	Server     string `proxy:"server"`
+	Port       int    `proxy:"port"`
+	PrivateKey string `proxy:"private-key"`
+	PublicKey  string `proxy:"public-key"`
+	Ip         string `proxy:"ip,omitempty"`
+	Ipv6       string `proxy:"ipv6,omitempty"`
+	URI        string `proxy:"uri,omitempty"`
+	// UDPURI is an RFC 9298 template, for example
+	// https://proxy.example.com/.well-known/masque/udp/{target_host}/{target_port}/.
+	// In h3-l4proxy mode it carries UDP with CONNECT-UDP.
+	UDPURI           string `proxy:"udp-uri,omitempty"`
 	SNI              string `proxy:"sni,omitempty"`
 	MTU              int    `proxy:"mtu,omitempty"`
 	UDP              bool   `proxy:"udp,omitempty"`
@@ -222,11 +229,15 @@ func NewMasque(option MasqueOption) (*Masque, error) {
 
 	var has6 bool
 	if l4proxy {
-		outbound.l4Client = masque.NewL4Client(outbound.runCtx, outbound.dialQuic)
 		if outbound.udp {
-			log.Warnln("[Masque](%s) L4 proxy mode is not supported for UDP", outbound.name)
-			outbound.udp = false
+			if option.UDPURI == "" {
+				log.Warnln("[Masque](%s) L4 proxy mode carries UDP only with `udp-uri` (CONNECT-UDP); UDP is disabled", outbound.name)
+				outbound.udp = false
+			} else if outbound.udpTemplate, err = masque.ParseUDPTemplate(option.UDPURI); err != nil {
+				return nil, err
+			}
 		}
+		outbound.l4Client = masque.NewL4Client(outbound.runCtx, outbound.dialQuic, outbound.udpTemplate != nil)
 		has6 = true // l4 proxy mode always has ipv6
 	} else {
 		prefixes, err := option.Prefixes()
@@ -492,7 +503,17 @@ func (w *Masque) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Con
 
 func (w *Masque) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
 	if w.l4Client != nil {
-		return nil, errors.New("masque L4 proxy mode is not supported for UDP")
+		if w.udpTemplate == nil {
+			return nil, errors.New("masque L4 proxy mode needs `udp-uri` for UDP")
+		}
+		if err = w.ResolveUDP(ctx, metadata); err != nil {
+			return nil, err
+		}
+		udpConn, err := w.l4Client.ListenPacket(ctx, w.udpTemplate)
+		if err != nil {
+			return nil, err
+		}
+		return NewPacketConn(N.NewDeadlineNetPacketConn(udpConn), w), nil
 	}
 	var pc net.PacketConn
 	if err = w.run(ctx); err != nil {

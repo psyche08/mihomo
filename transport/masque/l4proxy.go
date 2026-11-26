@@ -21,17 +21,22 @@ const (
 type DialQuicFn func(ctx context.Context) (net.PacketConn, *quic.Conn, error)
 
 type L4Client struct {
-	dialFn     DialQuicFn
-	runLock    *semaphore.Weighted
-	runCtx     context.Context
-	clientConn *http3.ClientConn
+	dialFn          DialQuicFn
+	runLock         *semaphore.Weighted
+	runCtx          context.Context
+	clientConn      *http3.ClientConn
+	enableDatagrams bool
 }
 
-func NewL4Client(runCtx context.Context, dialFn DialQuicFn) *L4Client {
+// NewL4Client creates a client for standard CONNECT streams. enableDatagrams
+// negotiates HTTP datagrams (RFC 9297), which CONNECT-UDP needs; leave it off
+// for endpoints that only relay TCP.
+func NewL4Client(runCtx context.Context, dialFn DialQuicFn, enableDatagrams bool) *L4Client {
 	return &L4Client{
-		dialFn:  dialFn,
-		runLock: semaphore.NewWeighted(1),
-		runCtx:  runCtx,
+		dialFn:          dialFn,
+		runLock:         semaphore.NewWeighted(1),
+		runCtx:          runCtx,
+		enableDatagrams: enableDatagrams,
 	}
 }
 
@@ -80,7 +85,7 @@ func (c *L4Client) dialConn(ctx context.Context) (*http3.ClientConn, error) {
 	if err != nil {
 		return nil, err
 	}
-	tr := &http3.Transport{}
+	tr := &http3.Transport{EnableDatagrams: c.enableDatagrams}
 	clientConn := tr.NewClientConn(quicConn)
 	c.clientConn = clientConn
 	return clientConn, nil
