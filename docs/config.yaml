@@ -1485,7 +1485,8 @@ proxies: # socks5
     port: 443
     private-key: MHcCAQEEILI1eOtnbEIh89Fj4yNDuFR6UjayCKI3NdLl3DhetimWoAoGCCqGSM49AwEHoUQDQgAEgyXrE8v+hHsHy3ewSb3WcRjYgCrM9T9hiE0Uv6k2DZ1+4kefrDT9v1Q/8wdRigTf6t6gGNUV8W+IUMdrfUt+9g==
     public-key: MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG7SxI8tsW8OR1A5tv/zCzVbCRRh2t87/kxnP6lAy0lkr7qYwu+ox+k3dr6w==
-    udp: false # 目前 l4proxy 模式不支持 udp
+    udp: false # l4proxy 模式需同时配置 udp-uri 才会转发 udp
+    # udp-uri: "https://proxy.example.com/.well-known/masque/udp/{target_host}/{target_port}/" # RFC 9298 CONNECT-UDP 模板；配置后 udp: true 经 CONNECT-UDP 转发，未配置时 udp 被关闭
     network: h3-l4proxy
     # 一个出站代理的标识。当值不为空时，将使用指定的 proxy 发出连接
     # dialer-proxy: "ss1"
