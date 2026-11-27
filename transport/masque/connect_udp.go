@@ -10,7 +10,11 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/metacubex/mihomo/common/contextutils"
+	"github.com/metacubex/mihomo/log"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/quic-go"
@@ -34,6 +38,19 @@ const (
 )
 
 var errUDPConnClosed = errors.New("masque: UDP connection closed")
+
+// Tunnel recovery limits, variables so that tests can shorten them.
+var (
+	// udpTunnelSetupTimeout bounds opening a tunnel. A proxy that does not
+	// answer in time is treated as unhealthy and its HTTP/3 connection is
+	// replaced, so a write never waits on it indefinitely.
+	udpTunnelSetupTimeout = 10 * time.Second
+	// udpTunnelSilenceLimit is how long a tunnel may keep sending without
+	// receiving anything before it is replaced. Mihomo keeps a UDP mapping
+	// alive while the client sends, so a tunnel that silently stopped
+	// forwarding would otherwise never recover.
+	udpTunnelSilenceLimit = 30 * time.Second
+)
 
 // ParseUDPTemplate validates an RFC 9298 URI template. Both target variables
 // are required, so every destination gets its own request.
@@ -62,13 +79,16 @@ type udpPacket struct {
 }
 
 // UDPConn multiplexes CONNECT-UDP tunnels to many targets behind one
-// net.PacketConn. A tunnel is opened on the first packet to a target and lives
-// until the connection is closed.
+// net.PacketConn. A tunnel is opened on the first packet to a target and is
+// replaced when the proxy ends it, when it stops answering, or when its
+// HTTP/3 connection fails.
 type UDPConn struct {
-	client   *L4Client
-	template *uritemplate.Template
-	ctx      context.Context
-	cancel   context.CancelCauseFunc
+	client       *L4Client
+	template     *uritemplate.Template
+	ctx          context.Context
+	cancel       context.CancelCauseFunc
+	setupTimeout time.Duration
+	silenceLimit time.Duration
 
 	mu       sync.Mutex
 	sessions map[netip.AddrPort]*udpSession
@@ -80,6 +100,23 @@ type udpSession struct {
 	stream *http3.RequestStream
 	conn   *http3.ClientConn
 	addr   *net.UDPAddr
+	// unansweredSince is the UnixNano time of the first datagram sent since
+	// the last one received, or zero.
+	unansweredSince atomic.Int64
+}
+
+func (s *udpSession) markSent(now time.Time) {
+	s.unansweredSince.CompareAndSwap(0, now.UnixNano())
+}
+
+func (s *udpSession) markReceived() { s.unansweredSince.Store(0) }
+
+func (s *udpSession) silentFor(now time.Time) time.Duration {
+	since := s.unansweredSince.Load()
+	if since == 0 {
+		return 0
+	}
+	return now.Sub(time.Unix(0, since))
 }
 
 type udpSessionDial struct {
@@ -104,13 +141,15 @@ func (c *L4Client) ListenPacket(ctx context.Context, template *uritemplate.Templ
 	}
 	connCtx, cancel := context.WithCancelCause(c.runCtx)
 	return &UDPConn{
-		client:   c,
-		template: template,
-		ctx:      connCtx,
-		cancel:   cancel,
-		sessions: map[netip.AddrPort]*udpSession{},
-		pending:  map[netip.AddrPort]*udpSessionDial{},
-		packets:  make(chan udpPacket, udpPacketQueueLength),
+		client:       c,
+		template:     template,
+		ctx:          connCtx,
+		cancel:       cancel,
+		setupTimeout: udpTunnelSetupTimeout,
+		silenceLimit: udpTunnelSilenceLimit,
+		sessions:     map[netip.AddrPort]*udpSession{},
+		pending:      map[netip.AddrPort]*udpSessionDial{},
+		packets:      make(chan udpPacket, udpPacketQueueLength),
 	}, nil
 }
 
@@ -138,6 +177,14 @@ func (u *UDPConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	now := time.Now()
+	if silent := session.silentFor(now); silent > u.silenceLimit {
+		log.Debugln("[Masque] connect-udp tunnel to %s sent for %s without a reply; reopening", target, silent.Round(time.Second))
+		u.dropSession(target, session)
+		if session, err = u.session(target); err != nil {
+			return 0, err
+		}
+	}
 	datagram := make([]byte, 0, quicvarint.Len(connectUDPContextID)+len(b))
 	datagram = quicvarint.Append(datagram, connectUDPContextID)
 	datagram = append(datagram, b...)
@@ -149,6 +196,7 @@ func (u *UDPConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 		}
 		return 0, err
 	}
+	session.markSent(now)
 	return len(b), nil
 }
 
@@ -164,8 +212,12 @@ func (u *UDPConn) session(target netip.AddrPort) (*udpSession, error) {
 	}
 	if d, ok := u.pending[target]; ok {
 		u.mu.Unlock()
-		<-d.done
-		return d.session, d.err
+		select {
+		case <-d.done:
+			return d.session, d.err
+		case <-u.ctx.Done():
+			return nil, errUDPConnClosed
+		}
 	}
 	d := &udpSessionDial{done: make(chan struct{})}
 	u.pending[target] = d
@@ -195,13 +247,27 @@ func (u *UDPConn) session(target netip.AddrPort) (*udpSession, error) {
 }
 
 func (u *UDPConn) openSession(target netip.AddrPort) (*udpSession, error) {
-	conn, err := u.client.dialConn(u.ctx)
+	ctx, cancel := context.WithTimeout(u.ctx, u.setupTimeout)
+	defer cancel()
+	conn, err := u.client.dialConn(ctx)
 	if err != nil {
 		return nil, err
 	}
+	session, err := u.requestTunnel(ctx, conn, target)
+	if err != nil && ctx.Err() != nil && u.ctx.Err() == nil {
+		// The proxy did not answer in time. Requests on this connection are
+		// not being served, so replace it rather than queue more behind it.
+		log.Warnln("[Masque] connect-udp tunnel to %s not established within %s; replacing the connection", target, u.setupTimeout)
+		_ = u.client.closeConn(conn)
+		return nil, fmt.Errorf("masque: connect-udp tunnel to %s not established within %s", target, u.setupTimeout)
+	}
+	return session, err
+}
+
+func (u *UDPConn) requestTunnel(ctx context.Context, conn *http3.ClientConn, target netip.AddrPort) (*udpSession, error) {
 	select {
-	case <-u.ctx.Done():
-		return nil, errUDPConnClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	case <-conn.Context().Done():
 		_ = u.client.closeConn(conn)
 		return nil, context.Cause(conn.Context())
@@ -223,33 +289,51 @@ func (u *UDPConn) openSession(target netip.AddrPort) (*udpSession, error) {
 		return nil, fmt.Errorf("masque: invalid connect-udp URI: %w", err)
 	}
 
-	stream, err := conn.OpenRequestStream(u.ctx)
+	stream, err := conn.OpenRequestStream(ctx)
 	if err != nil {
-		// A stream that cannot be opened means the connection is unusable.
-		_ = u.client.closeConn(conn)
+		if ctx.Err() == nil {
+			// A stream that cannot be opened means the connection is unusable.
+			_ = u.client.closeConn(conn)
+		}
 		return nil, err
 	}
+	abort := func() {
+		stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
+		stream.CancelWrite(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
+	}
+	// SendRequestHeader and ReadResponse take no context: abort the stream
+	// when setup runs out of time or the connection is closed.
+	stop := contextutils.AfterFunc(ctx, abort)
+	rsp, err := sendConnectUDP(stream, u2)
+	if !stop() {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		abort()
+		return nil, err
+	}
+	if rsp.StatusCode < 200 || rsp.StatusCode > 299 {
+		abort()
+		return nil, fmt.Errorf("masque: connect-udp rejected with status %d", rsp.StatusCode)
+	}
+	return &udpSession{stream: stream, conn: conn, addr: net.UDPAddrFromAddrPort(target)}, nil
+}
+
+func sendConnectUDP(stream *http3.RequestStream, u *url.URL) (*http.Response, error) {
 	if err := stream.SendRequestHeader(&http.Request{
 		Method: http.MethodConnect,
 		Proto:  connectUDPProtocol,
-		Host:   u2.Host,
+		Host:   u.Host,
 		Header: http.Header{http3.CapsuleProtocolHeader: []string{capsuleProtocolHeaderOn}},
-		URL:    u2,
+		URL:    u,
 	}); err != nil {
-		stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
 		return nil, fmt.Errorf("masque: sending connect-udp request: %w", err)
 	}
 	rsp, err := stream.ReadResponse()
 	if err != nil {
-		stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
 		return nil, fmt.Errorf("masque: reading connect-udp response: %w", err)
 	}
-	if rsp.StatusCode < 200 || rsp.StatusCode > 299 {
-		stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
-		_ = stream.Close()
-		return nil, fmt.Errorf("masque: connect-udp rejected with status %d", rsp.StatusCode)
-	}
-	return &udpSession{stream: stream, conn: conn, addr: net.UDPAddrFromAddrPort(target)}, nil
+	return rsp, nil
 }
 
 func (u *UDPConn) receive(target netip.AddrPort, s *udpSession) {
@@ -279,6 +363,9 @@ func (u *UDPConn) readCapsules(target netip.AddrPort, s *udpSession) {
 	for {
 		capsuleType, r, err := parser.Next()
 		if err != nil {
+			if u.ctx.Err() == nil {
+				log.Debugln("[Masque] connect-udp tunnel to %s ended: %v", target, err)
+			}
 			return
 		}
 		if capsuleType != datagramCapsuleType || r.Remaining() > maxDatagramCapsule {
@@ -304,6 +391,7 @@ func (u *UDPConn) deliver(s *udpSession, datagram []byte) {
 		// Unknown context IDs must be dropped silently (RFC 9298 §4).
 		return
 	}
+	s.markReceived()
 	select {
 	case u.packets <- udpPacket{data: datagram[n:], addr: s.addr}:
 	case <-u.ctx.Done():
