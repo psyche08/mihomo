@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"net/url"
@@ -26,6 +27,10 @@ const (
 	connectUDPContextID     = 0
 	capsuleProtocolHeaderOn = "?1"
 	udpPacketQueueLength    = 256
+	// datagramCapsuleType is the RFC 9297 DATAGRAM capsule, which carries an
+	// HTTP datagram on the request stream instead of a QUIC DATAGRAM frame.
+	datagramCapsuleType http3.CapsuleType = 0x00
+	maxDatagramCapsule                    = 65535 + 8
 )
 
 var errUDPConnClosed = errors.New("masque: UDP connection closed")
@@ -184,6 +189,7 @@ func (u *UDPConn) session(target netip.AddrPort) (*udpSession, error) {
 	close(d.done)
 	if d.err == nil {
 		go u.receive(target, d.session)
+		go u.readCapsules(target, d.session)
 	}
 	return d.session, d.err
 }
@@ -257,19 +263,52 @@ func (u *UDPConn) receive(target netip.AddrPort, s *udpSession) {
 			}
 			return
 		}
-		contextID, n, err := quicvarint.Parse(datagram)
-		if err != nil || contextID != connectUDPContextID {
-			// Unknown context IDs must be dropped silently (RFC 9298 §4).
+		u.deliver(s, datagram)
+	}
+}
+
+// readCapsules reads the request stream for the tunnel's lifetime. The peer
+// closes a tunnel (for example when it has been idle) on this stream, and
+// ReceiveDatagram never observes that on its own: without this reader the
+// session would stay mapped and every later packet would vanish into the dead
+// tunnel. Ending the stream drops the session, so the next packet to the
+// target opens a fresh one.
+func (u *UDPConn) readCapsules(target netip.AddrPort, s *udpSession) {
+	defer u.dropSession(target, s)
+	parser := http3.NewCapsuleParser(s.stream)
+	for {
+		capsuleType, r, err := parser.Next()
+		if err != nil {
+			return
+		}
+		if capsuleType != datagramCapsuleType || r.Remaining() > maxDatagramCapsule {
+			// Unknown capsule types are skipped (RFC 9297 §3.2).
+			if r.Discard() != nil {
+				return
+			}
 			continue
 		}
-		payload := datagram[n:]
-		select {
-		case u.packets <- udpPacket{data: payload, addr: s.addr}:
-		case <-u.ctx.Done():
+		datagram, err := io.ReadAll(r)
+		if err != nil {
 			return
-		default:
-			// Like a socket buffer: drop when the reader falls behind.
 		}
+		u.deliver(s, datagram)
+	}
+}
+
+// deliver queues the payload of one HTTP datagram, received as a QUIC
+// DATAGRAM frame or a DATAGRAM capsule.
+func (u *UDPConn) deliver(s *udpSession, datagram []byte) {
+	contextID, n, err := quicvarint.Parse(datagram)
+	if err != nil || contextID != connectUDPContextID {
+		// Unknown context IDs must be dropped silently (RFC 9298 §4).
+		return
+	}
+	select {
+	case u.packets <- udpPacket{data: datagram[n:], addr: s.addr}:
+	case <-u.ctx.Done():
+	default:
+		// Like a socket buffer: drop when the reader falls behind.
 	}
 }
 

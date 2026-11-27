@@ -25,7 +25,9 @@ import (
 
 // connectUDPServer is a minimal RFC 9298 proxy: it answers each datagram with
 // the payload followed by "|" and the target the request named, so tests can
-// tell tunnels apart without real UDP sockets.
+// tell tunnels apart without real UDP sockets. The payload "bye" makes it close
+// the tunnel without answering, and "capsule" makes it answer with a DATAGRAM
+// capsule on the request stream instead of a QUIC datagram.
 type connectUDPServer struct {
 	addr     string
 	mu       sync.Mutex
@@ -95,12 +97,24 @@ func startConnectUDPServer(t *testing.T, s *connectUDPServer) {
 				if err != nil || contextID != connectUDPContextID {
 					continue
 				}
+				payload := string(datagram[n:])
+				if payload == "bye" {
+					// FIN only, like a proxy expiring an idle tunnel: no
+					// STOP_SENDING, so the client's writes keep succeeding.
+					_ = str.Close()
+					return
+				}
 				if s.extraContextID {
 					_ = str.SendDatagram(append(quicvarint.Append(nil, 7), []byte("ignore me")...))
 				}
 				reply := quicvarint.Append(nil, connectUDPContextID)
-				reply = append(reply, datagram[n:]...)
-				reply = append(reply, []byte("|"+target)...)
+				reply = append(reply, payload+"|"+target...)
+				if payload == "capsule" {
+					// An unknown capsule type first, which must be skipped.
+					_ = http3.WriteCapsule(quicvarint.NewWriter(str), 0x2a, []byte("skip"))
+					_ = http3.WriteCapsule(quicvarint.NewWriter(str), datagramCapsuleType, reply)
+					continue
+				}
 				_ = str.SendDatagram(reply)
 			}
 		}),
@@ -219,6 +233,65 @@ func TestConnectUDPDropsUnknownContextIDs(t *testing.T) {
 	}
 	if data, _ := readWithin(t, conn, 5*time.Second); string(data) != "ping|198.51.100.7:4433" {
 		t.Fatalf("reply %q, want only the context-0 payload", data)
+	}
+}
+
+// A tunnel the proxy closes (as it does for idle tunnels) must be replaced by
+// the next packets to that target, not keep swallowing them.
+func TestConnectUDPReopensTunnelClosedByProxy(t *testing.T) {
+	server := &connectUDPServer{}
+	startConnectUDPServer(t, server)
+	conn := newTestUDPConn(t, server)
+	target := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.9:123"))
+	if _, err := conn.WriteTo([]byte("hello"), target); err != nil {
+		t.Fatal(err)
+	}
+	readWithin(t, conn, 5*time.Second)
+	if _, err := conn.WriteTo([]byte("bye"), target); err != nil {
+		t.Fatal(err)
+	}
+
+	replies := make(chan string, 1)
+	go func() {
+		buf := make([]byte, 2048)
+		n, _, err := conn.ReadFrom(buf)
+		if err == nil {
+			replies <- string(buf[:n])
+		}
+	}()
+	deadline := time.After(5 * time.Second)
+	retry := time.NewTicker(100 * time.Millisecond)
+	defer retry.Stop()
+	for {
+		select {
+		case reply := <-replies:
+			if want := "again|" + target.String(); reply != want {
+				t.Fatalf("reply %q, want %q", reply, want)
+			}
+			if got := server.seen(); len(got) != 2 {
+				t.Fatalf("server saw requests %v, want the closed tunnel and its replacement", got)
+			}
+			return
+		case <-retry.C:
+			// Packets sent before the client sees the close are lost, as UDP
+			// may lose them; the application retries.
+			_, _ = conn.WriteTo([]byte("again"), target)
+		case <-deadline:
+			t.Fatalf("no reply after the proxy closed the tunnel; server saw %v", server.seen())
+		}
+	}
+}
+
+func TestConnectUDPDatagramCapsule(t *testing.T) {
+	server := &connectUDPServer{}
+	startConnectUDPServer(t, server)
+	conn := newTestUDPConn(t, server)
+	target := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("203.0.113.5:53"))
+	if _, err := conn.WriteTo([]byte("capsule"), target); err != nil {
+		t.Fatal(err)
+	}
+	if data, addr := readWithin(t, conn, 5*time.Second); string(data) != "capsule|"+target.String() || addr.String() != target.String() {
+		t.Fatalf("reply %q from %v", data, addr)
 	}
 }
 
