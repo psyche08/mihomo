@@ -27,7 +27,9 @@ import (
 // the payload followed by "|" and the target the request named, so tests can
 // tell tunnels apart without real UDP sockets. The payload "bye" makes it close
 // the tunnel without answering, and "capsule" makes it answer with a DATAGRAM
-// capsule on the request stream instead of a QUIC datagram.
+// capsule on the request stream instead of a QUIC datagram. Target port 9
+// never gets a response to its request, and the first tunnel to port 7
+// swallows every datagram.
 type connectUDPServer struct {
 	addr     string
 	mu       sync.Mutex
@@ -83,7 +85,18 @@ func startConnectUDPServer(t *testing.T, s *connectUDPServer) {
 			target := net.JoinHostPort(host, parts[3])
 			s.mu.Lock()
 			s.requests = append(s.requests, target)
+			attempt := 0
+			for _, seen := range s.requests {
+				if seen == target {
+					attempt++
+				}
+			}
 			s.mu.Unlock()
+			if parts[3] == "9" {
+				<-r.Context().Done()
+				return
+			}
+			silent := parts[3] == "7" && attempt == 1
 			w.Header().Set(http3.CapsuleProtocolHeader, capsuleProtocolHeaderOn)
 			w.WriteHeader(http.StatusOK)
 			w.(http.Flusher).Flush()
@@ -98,6 +111,9 @@ func startConnectUDPServer(t *testing.T, s *connectUDPServer) {
 					continue
 				}
 				payload := string(datagram[n:])
+				if silent {
+					continue
+				}
 				if payload == "bye" {
 					// FIN only, like a proxy expiring an idle tunnel: no
 					// STOP_SENDING, so the client's writes keep succeeding.
@@ -279,6 +295,88 @@ func TestConnectUDPReopensTunnelClosedByProxy(t *testing.T) {
 		case <-deadline:
 			t.Fatalf("no reply after the proxy closed the tunnel; server saw %v", server.seen())
 		}
+	}
+}
+
+// shorten sets a recovery limit for one test.
+func shorten(t *testing.T, limit *time.Duration, d time.Duration) {
+	t.Helper()
+	saved := *limit
+	*limit = d
+	t.Cleanup(func() { *limit = saved })
+}
+
+// writeUntilReply resends payload until a reply arrives, as an application
+// retries over UDP.
+func writeUntilReply(t *testing.T, conn *UDPConn, payload string, target net.Addr, within time.Duration) string {
+	t.Helper()
+	replies := make(chan string, 1)
+	go func() {
+		buf := make([]byte, 2048)
+		n, _, err := conn.ReadFrom(buf)
+		if err == nil {
+			replies <- string(buf[:n])
+		}
+	}()
+	deadline := time.After(within)
+	retry := time.NewTicker(100 * time.Millisecond)
+	defer retry.Stop()
+	_, _ = conn.WriteTo([]byte(payload), target)
+	for {
+		select {
+		case reply := <-replies:
+			return reply
+		case <-retry.C:
+			_, _ = conn.WriteTo([]byte(payload), target)
+		case <-deadline:
+			t.Fatalf("no reply from %v within %s", target, within)
+			return ""
+		}
+	}
+}
+
+// A tunnel that keeps swallowing datagrams is replaced while the application
+// keeps sending; Mihomo would otherwise keep the dead mapping alive forever.
+func TestConnectUDPReplacesSilentTunnel(t *testing.T) {
+	shorten(t, &udpTunnelSilenceLimit, 300*time.Millisecond)
+	server := &connectUDPServer{}
+	startConnectUDPServer(t, server)
+	conn := newTestUDPConn(t, server)
+	target := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.1:7"))
+	if reply := writeUntilReply(t, conn, "ping", target, 5*time.Second); reply != "ping|192.0.2.1:7" {
+		t.Fatalf("reply %q", reply)
+	}
+	if got := server.seen(); len(got) != 2 {
+		t.Fatalf("server saw requests %v, want the silent tunnel and its replacement", got)
+	}
+}
+
+// A request the proxy never answers fails the write within the setup timeout
+// instead of blocking it, and the next tunnel goes over a fresh connection.
+func TestConnectUDPSetupTimeout(t *testing.T) {
+	shorten(t, &udpTunnelSetupTimeout, 300*time.Millisecond)
+	server := &connectUDPServer{}
+	startConnectUDPServer(t, server)
+	conn := newTestUDPConn(t, server)
+	conn.client.runLock.Acquire(context.Background(), 1)
+	before := conn.client.clientConn
+	conn.client.runLock.Release(1)
+	started := time.Now()
+	if _, err := conn.WriteTo([]byte("x"), net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.1:9"))); err == nil {
+		t.Fatal("WriteTo succeeded without a tunnel")
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("WriteTo blocked for %s", elapsed)
+	}
+	target := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.1:53"))
+	if reply := writeUntilReply(t, conn, "next", target, 5*time.Second); reply != "next|192.0.2.1:53" {
+		t.Fatalf("reply %q", reply)
+	}
+	conn.client.runLock.Acquire(context.Background(), 1)
+	after := conn.client.clientConn
+	conn.client.runLock.Release(1)
+	if after == before {
+		t.Fatal("the unresponsive HTTP/3 connection was kept")
 	}
 }
 
